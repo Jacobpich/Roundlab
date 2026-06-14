@@ -22,6 +22,15 @@ describe("analyzeRecent20", () => {
     expect(analysis.chartData).toHaveLength(sampleRounds.length);
   });
 
+  it("builds a score distribution for the overview metric toggle", () => {
+    const analysis = analyzeRecent20(sampleRounds);
+    const scoreBins = analysis.scoreDistribution.map((bin) => bin.label);
+    const totalScores = analysis.scoreDistribution.reduce((sum, bin) => sum + bin.count, 0);
+
+    expect(scoreBins).toEqual(["< 70", "70-74", "75-79", "80-84", "85+"]);
+    expect(totalScores).toBe(analysis.recentCount);
+  });
+
   it("includes round details needed by the differential chart tooltip", () => {
     const analysis = analyzeRecent20(sampleRounds);
 

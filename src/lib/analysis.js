@@ -195,18 +195,28 @@ function buildLeaks(rounds) {
   return leaks.sort((a, b) => b.score - a.score);
 }
 
-function distribution(rounds) {
-  const diffs = rounds.map((round) => round.differential).filter(Number.isFinite);
+function distribution(rounds, metric = "differential") {
+  const values = rounds.map((round) => round[metric]).filter(Number.isFinite);
   const bins = [
-    { label: "< 0", min: -Infinity, max: 0 },
-    { label: "0-4", min: 0, max: 4 },
-    { label: "4-8", min: 4, max: 8 },
-    { label: "8-12", min: 8, max: 12 },
-    { label: "12+", min: 12, max: Infinity },
+    ...(metric === "score"
+      ? [
+          { label: "< 70", min: -Infinity, max: 70 },
+          { label: "70-74", min: 70, max: 75 },
+          { label: "75-79", min: 75, max: 80 },
+          { label: "80-84", min: 80, max: 85 },
+          { label: "85+", min: 85, max: Infinity },
+        ]
+      : [
+          { label: "< 0", min: -Infinity, max: 0 },
+          { label: "0-4", min: 0, max: 4 },
+          { label: "4-8", min: 4, max: 8 },
+          { label: "8-12", min: 8, max: 12 },
+          { label: "12+", min: 12, max: Infinity },
+        ]),
   ];
   return bins.map((bin) => ({
     label: bin.label,
-    count: diffs.filter((diff) => diff >= bin.min && diff < bin.max).length,
+    count: values.filter((value) => value >= bin.min && value < bin.max).length,
   }));
 }
 
@@ -283,8 +293,11 @@ export function analyzeRecent20(allRounds, options = {}) {
         course: round.course,
         tee: round.tee,
         score: round.score,
+        postedScore: round.postedScore,
+        scoreWasNormalized: round.scoreWasNormalized,
         differential: round.differential,
         par: round.par,
+        postedPar: round.postedPar,
         rating: round.rating,
         slope: round.slope,
         holesPlayed: round.holesPlayed,
@@ -296,6 +309,7 @@ export function analyzeRecent20(allRounds, options = {}) {
         sourceHasStats: round.sourceHasStats,
       })),
     distribution: distribution(selectedRounds),
+    scoreDistribution: distribution(selectedRounds, "score"),
     leaks,
     topRecommendations,
     drillPlan: drillPlan.slice(0, 5),

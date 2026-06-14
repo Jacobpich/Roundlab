@@ -1,7 +1,10 @@
 import {
   Activity,
   AlertTriangle,
+  ArrowDown,
   ArrowRight,
+  ArrowUp,
+  ArrowUpDown,
   BarChart3,
   CalendarDays,
   Check,
@@ -15,14 +18,21 @@ import {
   LineChart as LineChartIcon,
   ListFilter,
   LogOut,
+  Minus,
+  Monitor,
+  Moon,
   RefreshCw,
   Search,
   Settings,
   Shield,
+  Sun,
   Target,
+  TrendingDown,
+  TrendingUp,
+  Trophy,
   X,
 } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { createContext, useContext, useEffect, useMemo, useState } from "react";
 import {
   Bar,
   BarChart,
@@ -48,6 +58,25 @@ const nav = [
   { id: "settings", label: "Settings", icon: Settings },
 ];
 
+const CHART_METRICS = {
+  differential: {
+    key: "differential",
+    label: "Differential",
+    trendTitle: "Score Differential Trend",
+    distributionTitle: "Differential Distribution",
+    ariaLabel: "score differential trend",
+    distributionKey: "distribution",
+  },
+  score: {
+    key: "score",
+    label: "Score",
+    trendTitle: "Score Trend",
+    distributionTitle: "Score Distribution",
+    ariaLabel: "gross score trend",
+    distributionKey: "scoreDistribution",
+  },
+};
+
 function formatDate(date) {
   if (!date) return "Never";
   return new Intl.DateTimeFormat("en", { month: "short", day: "numeric", year: "numeric" }).format(new Date(date));
@@ -63,6 +92,58 @@ function formatTime(date) {
   }).format(new Date(date));
 }
 
+// Key is versioned: the original key was auto-written with "light" on every
+// load, so honoring it would prevent the system default from ever applying.
+const THEME_STORAGE_KEY = "roundlab-theme-choice";
+const ThemeContext = createContext("light");
+
+// Recharts takes concrete color values, so the chart palette is mirrored here
+// per theme instead of read from CSS variables.
+const CHART_COLORS = {
+  light: {
+    grid: "#e6e3d8",
+    tick: "#91998f",
+    tooltipBg: "#ffffff",
+    tooltipBorder: "#e6e3d8",
+    tooltipInk: "#1d2620",
+    cursor: "rgba(29, 38, 32, 0.05)",
+    green: "#0e7d48",
+    blue: "#44719e",
+  },
+  dark: {
+    grid: "#2b322a",
+    tick: "#79827a",
+    tooltipBg: "#222922",
+    tooltipBorder: "#3a423a",
+    tooltipInk: "#e9ece6",
+    cursor: "rgba(233, 236, 230, 0.06)",
+    green: "#4cb87c",
+    blue: "#7da7d4",
+  },
+};
+
+function loadTheme() {
+  try {
+    const value = localStorage.getItem(THEME_STORAGE_KEY);
+    return value === "dark" || value === "light" ? value : "system";
+  } catch {
+    return "system";
+  }
+}
+
+// Traditional scorecard notation: circles under par (one per stroke gained,
+// up to a triple circle for an albatross), boxes over par (single for bogey,
+// double for double bogey, shaded for triple or worse).
+function scoreMarkClass(vsPar) {
+  if (!Number.isFinite(vsPar) || vsPar === 0) return "";
+  if (vsPar <= -3) return "mark-circle-3";
+  if (vsPar === -2) return "mark-circle-2";
+  if (vsPar === -1) return "mark-circle-1";
+  if (vsPar === 1) return "mark-box-1";
+  if (vsPar === 2) return "mark-box-2";
+  return "mark-box-3";
+}
+
 function signed(value, suffix = "") {
   if (value === null || value === undefined) return "n/a";
   return `${value > 0 ? "+" : ""}${value}${suffix}`;
@@ -70,6 +151,12 @@ function signed(value, suffix = "") {
 
 function displayValue(value, suffix = "") {
   return value === null || value === undefined || value === "" ? "n/a" : `${value}${suffix}`;
+}
+
+function normalizedScoreDetail(round) {
+  if (!round.scoreWasNormalized) return signed(round.vsPar);
+  const method = round.scoreNormalization === "projected" ? "projected from diff" : "doubled";
+  return `${displayValue(round.postedScore)} over 9H, ${method}`;
 }
 
 function average(values) {
@@ -359,11 +446,76 @@ export function buildIssueEvidence(issueKey, rounds) {
   };
 }
 
+export function buildScoringBreakdown(rounds) {
+  const counts = { eagle: 0, birdie: 0, par: 0, bogey: 0, double: 0 };
+  for (const round of rounds) {
+    const holes = Array.isArray(round.holes) ? round.holes : [];
+    for (const hole of holes) {
+      if (!isScoredHole(hole)) continue;
+      const vsPar = hole.score - hole.par;
+      if (vsPar <= -2) counts.eagle += 1;
+      else if (vsPar === -1) counts.birdie += 1;
+      else if (vsPar === 0) counts.par += 1;
+      else if (vsPar === 1) counts.bogey += 1;
+      else counts.double += 1;
+    }
+  }
+  const total = counts.eagle + counts.birdie + counts.par + counts.bogey + counts.double;
+  return { counts, total };
+}
+
+const PAR_TYPE_LABELS = { 3: "Par 3s", 4: "Par 4s", 5: "Par 5s" };
+
+export function buildParTypeStats(rounds) {
+  const groups = new Map();
+  for (const round of rounds) {
+    const holes = Array.isArray(round.holes) ? round.holes : [];
+    for (const hole of holes) {
+      if (!isScoredHole(hole) || !PAR_TYPE_LABELS[hole.par]) continue;
+      const group = groups.get(hole.par) || { par: hole.par, holes: 0, totalVsPar: 0, overPar: 0 };
+      group.holes += 1;
+      group.totalVsPar += hole.score - hole.par;
+      if (hole.score > hole.par) group.overPar += 1;
+      groups.set(hole.par, group);
+    }
+  }
+  return [3, 4, 5]
+    .filter((par) => groups.has(par))
+    .map((par) => {
+      const group = groups.get(par);
+      return {
+        par,
+        label: PAR_TYPE_LABELS[par],
+        holes: group.holes,
+        avgVsPar: round1(group.totalVsPar / group.holes),
+        overParPct: Math.round((group.overPar / group.holes) * 100),
+      };
+    });
+}
+
+function buildRecords(rounds) {
+  const lowestBy = (key) => {
+    const candidates = rounds.filter((round) => Number.isFinite(round[key]));
+    return candidates.sort((a, b) => a[key] - b[key])[0] || null;
+  };
+  const highestBy = (key) => {
+    const candidates = rounds.filter((round) => Number.isFinite(round[key]));
+    return candidates.sort((a, b) => b[key] - a[key])[0] || null;
+  };
+  return {
+    bestScore: lowestBy("score"),
+    bestDifferential: lowestBy("differential"),
+    fewestPutts: lowestBy("putts"),
+    bestGir: highestBy("girPct"),
+  };
+}
+
 export default function App() {
   const cached = loadCachedRounds();
   const [active, setActive] = useState("overview");
   const [rounds, setRounds] = useState(cached || sampleRounds);
   const [analysisScope, setAnalysisScope] = useState("recent20");
+  const [chartMetric, setChartMetric] = useState("differential");
   const [sampleMode, setSampleMode] = useState(!cached);
   const [syncedAt, setSyncedAt] = useState(loadSyncedAt());
   const [syncMeta, setSyncMeta] = useState(loadSyncMeta());
@@ -376,6 +528,32 @@ export default function App() {
   const [selectedRound, setSelectedRound] = useState(null);
   const [selectedCourse, setSelectedCourse] = useState(null);
   const [selectedIssueKey, setSelectedIssueKey] = useState(null);
+  const [theme, setTheme] = useState(loadTheme);
+  const [systemDark, setSystemDark] = useState(() => window.matchMedia?.("(prefers-color-scheme: dark)").matches ?? false);
+  const resolvedTheme = theme === "system" ? (systemDark ? "dark" : "light") : theme;
+
+  useEffect(() => {
+    document.documentElement.dataset.theme = resolvedTheme;
+  }, [resolvedTheme]);
+
+  // Persisted only on an explicit pick in Settings, so the "system" default
+  // keeps applying until the user actually chooses a theme.
+  const handleThemeChange = (value) => {
+    setTheme(value);
+    try {
+      localStorage.setItem(THEME_STORAGE_KEY, value);
+    } catch {
+      // Persisting the preference is best-effort.
+    }
+  };
+
+  useEffect(() => {
+    if (theme !== "system" || !window.matchMedia) return undefined;
+    const media = window.matchMedia("(prefers-color-scheme: dark)");
+    const onChange = (event) => setSystemDark(event.matches);
+    media.addEventListener("change", onChange);
+    return () => media.removeEventListener("change", onChange);
+  }, [theme]);
   const analysis = useMemo(() => analyzeRecent20(rounds, { scope: analysisScope }), [rounds, analysisScope]);
   const summarizedRounds = useMemo(() => rounds.map(summarizeRound), [rounds]);
   const analysisRounds = useMemo(() => {
@@ -448,6 +626,7 @@ export default function App() {
   });
 
   return (
+    <ThemeContext.Provider value={resolvedTheme}>
     <div className="app-shell">
       <aside className="sidebar">
         <div className="brand">
@@ -535,7 +714,10 @@ export default function App() {
             analysis={analysis}
             analysisScope={analysisScope}
             setAnalysisScope={setAnalysisScope}
+            chartMetric={chartMetric}
+            setChartMetric={setChartMetric}
             rounds={summarizedRounds}
+            analysisRounds={analysisRounds}
             sampleMode={sampleMode}
             staleCache={staleCache}
             syncedAt={syncedAt}
@@ -578,6 +760,8 @@ export default function App() {
             onClearCache={handleClearCache}
             onSync={handleSync}
             status={status}
+            theme={theme}
+            onThemeChange={handleThemeChange}
           />
         )}
         {selectedRound ? <RoundScorecardModal round={selectedRound} onClose={() => setSelectedRound(null)} /> : null}
@@ -606,6 +790,7 @@ export default function App() {
         ) : null}
       </main>
     </div>
+    </ThemeContext.Provider>
   );
 }
 
@@ -645,7 +830,10 @@ function Overview({
   analysis,
   analysisScope,
   setAnalysisScope,
+  chartMetric,
+  setChartMetric,
   rounds,
+  analysisRounds,
   sampleMode,
   staleCache,
   syncedAt,
@@ -657,8 +845,15 @@ function Overview({
   onCourseSelect,
   onIssueSelect,
 }) {
-  const best = analysis.trends.bestRound;
   const scope = analysis.scope;
+  const metric = CHART_METRICS[chartMetric] || CHART_METRICS.differential;
+  const distributionData = analysis[metric.distributionKey] || [];
+  const breakdown = useMemo(() => buildScoringBreakdown(analysisRounds), [analysisRounds]);
+  const parTypes = useMemo(() => buildParTypeStats(analysisRounds), [analysisRounds]);
+  const avgFairwayPct = round1(average(analysisRounds.map((round) => round.fairwayPct)));
+  const avgGirPct = round1(average(analysisRounds.map((round) => round.girPct)));
+  const avgPutts = round1(average(analysisRounds.map((round) => round.putts)));
+
   return (
     <div className="screen">
       <div className="screen-control-row">
@@ -666,29 +861,58 @@ function Overview({
           <strong>{scope.label}</strong>
           <span>{analysis.recentCount} of {analysis.roundCount} rounds analyzed</span>
         </div>
-        <label className="analysis-scope-control">
-          <span>Range</span>
-          <select value={analysisScope} onChange={(event) => setAnalysisScope(event.target.value)} aria-label="Analysis range">
-            <option value="recent20">Most recent 20</option>
-            <option value="all">All rounds</option>
-          </select>
-        </label>
+        <div className="analysis-controls">
+          <label className="analysis-select-control chart-metric">
+            <span>Metric</span>
+            <select value={chartMetric} onChange={(event) => setChartMetric(event.target.value)} aria-label="Chart metric">
+              <option value="differential">Differential</option>
+              <option value="score">Score</option>
+            </select>
+          </label>
+          <label className="analysis-select-control range">
+            <span>Range</span>
+            <select value={analysisScope} onChange={(event) => setAnalysisScope(event.target.value)} aria-label="Analysis range">
+              <option value="recent20">Most recent 20</option>
+              <option value="all">All rounds</option>
+            </select>
+          </label>
+        </div>
       </div>
-      <section className="metric-grid">
-        <Metric label="Current Handicap Est." value={analysis.currentHandicapEstimate ?? "n/a"} delta={signed(analysis.trends.recentFormDelta)} good={analysis.trends.recentFormDelta <= 0} />
-        <Metric label={scope.id === "all" ? "Avg Diff" : "Recent Avg Diff"} value={analysis.trends.avgDifferential20 ?? "n/a"} delta={scope.metricLabel} />
-        <Metric label="Rounds Imported" value={analysis.roundCount} delta={`${analysis.recentCount} analyzed`} />
-        <Metric label="Best Round" value={best ? best.score : "n/a"} delta={best ? `${best.differential} diff` : "no diff"} good />
-        <Metric label="Avg Score" value={analysis.trends.avgScore20 ?? "n/a"} delta={scope.metricLabel} />
-        <Metric label="Volatility" value={analysis.trends.volatility ?? "n/a"} delta="diff stdev" />
+      <section className="hero-row">
+        <HandicapHero analysis={analysis} />
+        <section className="metric-grid">
+          <Metric label="Avg Score" value={analysis.trends.avgScore20 ?? "n/a"} delta={scope.metricLabel} />
+          <Metric label="Rounds Imported" value={analysis.roundCount} delta={`${analysis.recentCount} analyzed`} />
+          <Metric label="Volatility" value={analysis.trends.volatility ?? "n/a"} delta="diff stdev" />
+          <Metric label="Fairways Hit" value={Number.isFinite(avgFairwayPct) ? `${Math.round(avgFairwayPct)}%` : "n/a"} delta="rounds with stats" good={avgFairwayPct >= 50} />
+          <Metric label="Greens in Reg" value={Number.isFinite(avgGirPct) ? `${Math.round(avgGirPct)}%` : "n/a"} delta="rounds with stats" good={avgGirPct >= 50} />
+          <Metric label="Putts / Round" value={avgPutts ?? "n/a"} delta="rounds with stats" good={avgPutts <= 32} />
+        </section>
       </section>
 
       <section className="two-col">
-        <Panel title="Score Differential Trend" meta={scope.chartMeta}>
-          <TrendChart data={analysis.chartData} label={`${scope.label} score differential trend`} />
+        <Panel title={metric.trendTitle} meta={scope.chartMeta}>
+          <TrendChart data={analysis.chartData} metricKey={metric.key} label={`${scope.label} ${metric.ariaLabel}`} />
         </Panel>
-        <Panel title="Differential Distribution" meta={scope.shortLabel}>
-          <DistributionChart data={analysis.distribution} />
+        <Panel title={metric.distributionTitle} meta={scope.shortLabel}>
+          <DistributionChart data={distributionData} />
+        </Panel>
+      </section>
+
+      <section className="two-col">
+        <Panel title="Scoring Breakdown" meta={`${breakdown.total} holes tracked`}>
+          {breakdown.total ? (
+            <ScoringBreakdown breakdown={breakdown} />
+          ) : (
+            <EmptyState title="No hole-by-hole data yet" text="Sync GHIN rounds with hole rows to see your eagle-to-double mix." />
+          )}
+        </Panel>
+        <Panel title="Par 3 / 4 / 5 Performance" meta="Avg vs par by hole type">
+          {parTypes.length ? (
+            <ParTypeList rows={parTypes} />
+          ) : (
+            <EmptyState title="No par data yet" text="Sync GHIN rounds with hole rows to compare your par 3, 4, and 5 scoring." />
+          )}
         </Panel>
       </section>
 
@@ -873,15 +1097,41 @@ function SyncDiagnostics({ meta, sampleMode }) {
 }
 
 function TrendsScreen({ analysis, rounds }) {
+  const chartColors = CHART_COLORS[useContext(ThemeContext)];
   const statsRounds = rounds.filter((round) => round.sourceHasStats);
   const girData = statsRounds.slice(0, 20).reverse().map((round, index) => ({
     index: index + 1,
     gir: round.girPct ?? 0,
     fairways: round.fairwayPct ?? 0,
   }));
+  const records = useMemo(() => buildRecords(rounds), [rounds]);
 
   return (
     <div className="screen">
+      <Panel title="Personal Records" meta="All imported rounds">
+        <div className="records-grid">
+          <RecordCard
+            label="Lowest Round"
+            value={records.bestScore ? records.bestScore.score : "n/a"}
+            meta={records.bestScore ? `${records.bestScore.course} - ${formatDate(records.bestScore.date)}` : "No scored rounds yet"}
+          />
+          <RecordCard
+            label="Best Differential"
+            value={records.bestDifferential ? records.bestDifferential.differential : "n/a"}
+            meta={records.bestDifferential ? `${records.bestDifferential.course} - ${formatDate(records.bestDifferential.date)}` : "No differentials yet"}
+          />
+          <RecordCard
+            label="Fewest Putts"
+            value={records.fewestPutts ? records.fewestPutts.putts : "n/a"}
+            meta={records.fewestPutts ? `${records.fewestPutts.course} - ${formatDate(records.fewestPutts.date)}` : "No putting stats yet"}
+          />
+          <RecordCard
+            label="Best GIR Round"
+            value={records.bestGir ? `${records.bestGir.girPct}%` : "n/a"}
+            meta={records.bestGir ? `${records.bestGir.course} - ${formatDate(records.bestGir.date)}` : "No GIR stats yet"}
+          />
+        </div>
+      </Panel>
       <section className="two-col">
         <Panel title="Differential Trend" meta="Recent form">
           <TrendChart data={analysis.chartData} />
@@ -890,19 +1140,19 @@ function TrendsScreen({ analysis, rounds }) {
           {girData.length ? (
             <ResponsiveContainer height={280}>
               <LineChart data={girData}>
-                <CartesianGrid stroke="#273447" vertical={false} />
-                <XAxis dataKey="index" tickLine={false} axisLine={false} tick={{ fill: "#9aa8ba", fontWeight: 700 }} />
-                <YAxis tickLine={false} axisLine={false} domain={[0, 100]} tick={{ fill: "#9aa8ba", fontWeight: 700 }} />
+                <CartesianGrid stroke={chartColors.grid} vertical={false} />
+                <XAxis dataKey="index" tickLine={false} axisLine={false} tick={{ fill: chartColors.tick, fontWeight: 550, fontSize: 12 }} />
+                <YAxis tickLine={false} axisLine={false} domain={[0, 100]} tick={{ fill: chartColors.tick, fontWeight: 550, fontSize: 12 }} />
                 <Tooltip
                   contentStyle={{
-                    borderRadius: 8,
-                    borderColor: "#334155",
-                    background: "#101925",
-                    color: "#eef5ff",
+                    borderRadius: 10,
+                    borderColor: chartColors.tooltipBorder,
+                    background: chartColors.tooltipBg,
+                    color: chartColors.tooltipInk,
                   }}
                 />
-                <Line type="monotone" dataKey="fairways" stroke="#2563eb" strokeWidth={2.5} dot={false} />
-                <Line type="monotone" dataKey="gir" stroke="#18a058" strokeWidth={2.5} dot={false} />
+                <Line type="monotone" dataKey="fairways" stroke={chartColors.blue} strokeWidth={2.2} dot={false} isAnimationActive={false} />
+                <Line type="monotone" dataKey="gir" stroke={chartColors.green} strokeWidth={2.2} dot={false} isAnimationActive={false} />
               </LineChart>
             </ResponsiveContainer>
           ) : (
@@ -952,9 +1202,30 @@ function PracticeScreen({ analysis }) {
   );
 }
 
-function SettingsScreen({ connected, sampleMode, syncedAt, syncMeta, roundCount, status, onLogout, onClearCache, onSync }) {
+const THEME_OPTIONS = [
+  { id: "light", label: "Light", icon: Sun },
+  { id: "dark", label: "Dark", icon: Moon },
+  { id: "system", label: "System", icon: Monitor },
+];
+
+function SettingsScreen({ connected, sampleMode, syncedAt, syncMeta, roundCount, status, onLogout, onClearCache, onSync, theme, onThemeChange }) {
   return (
     <div className="screen narrow">
+      <Panel title="Appearance" meta="Theme">
+        <div className="theme-options">
+          {THEME_OPTIONS.map(({ id, label, icon: Icon }) => (
+            <button
+              key={id}
+              className={theme === id ? "button secondary active" : "button secondary"}
+              aria-pressed={theme === id}
+              onClick={() => onThemeChange(id)}
+            >
+              <Icon size={15} />
+              {label}
+            </button>
+          ))}
+        </div>
+      </Panel>
       <Panel title="Local Data" meta="Privacy and sync">
         <div className="settings-list">
           <SettingRow label="GHIN session" value={connected ? "Connected" : "Not connected"} />
@@ -996,6 +1267,153 @@ function Metric({ label, value, delta, good }) {
   );
 }
 
+function HandicapHero({ analysis }) {
+  const delta = analysis.trends.recentFormDelta;
+  const best = analysis.trends.bestRound;
+  const hasDelta = Number.isFinite(delta) && delta !== 0;
+  const trendClass = !hasDelta ? "hero-trend flat" : delta < 0 ? "hero-trend" : "hero-trend worse";
+  const TrendIcon = !hasDelta ? Minus : delta < 0 ? TrendingDown : TrendingUp;
+
+  return (
+    <div className="hero-card">
+      <div className="hero-label">Handicap estimate</div>
+      <div className="hero-value-row">
+        <div className="hero-value">{analysis.currentHandicapEstimate ?? "n/a"}</div>
+        <span className={trendClass}>
+          <TrendIcon size={14} />
+          {signed(delta)} form
+        </span>
+      </div>
+      <div className="hero-sub">
+        Best 8 differentials from your recent sample. A negative form delta means your last 10 rounds beat the 10 before them.
+      </div>
+      <Sparkline data={analysis.chartData} />
+      <div className="hero-foot">
+        <div className="hero-foot-item">
+          <span>Avg Diff</span>
+          <strong>{analysis.trends.avgDifferential20 ?? "n/a"}</strong>
+        </div>
+        <div className="hero-foot-item">
+          <span>Best Round</span>
+          <strong>{best ? best.score : "n/a"}</strong>
+        </div>
+        <div className="hero-foot-item">
+          <span>Best Diff</span>
+          <strong>{best ? best.differential : "n/a"}</strong>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function Sparkline({ data, metricKey = "differential" }) {
+  const values = data.map((item) => item[metricKey]).filter(Number.isFinite);
+  if (values.length < 2) return null;
+
+  const width = 320;
+  const height = 64;
+  const min = Math.min(...values);
+  const max = Math.max(...values);
+  const span = Math.max(0.001, max - min);
+  const points = values.map((value, index) => [
+    (index / (values.length - 1)) * width,
+    height - 5 - ((value - min) / span) * (height - 10),
+  ]);
+  const line = points.map(([x, y]) => `${x},${y}`).join(" ");
+  const area = `M0,${height} L${points.map(([x, y]) => `${x},${y}`).join(" L")} L${width},${height} Z`;
+
+  return (
+    <div className="hero-spark" aria-hidden="true">
+      <svg viewBox={`0 0 ${width} ${height}`} preserveAspectRatio="none">
+        <defs>
+          <linearGradient id="spark-fill" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stopColor="rgba(143, 214, 174, 0.35)" />
+            <stop offset="100%" stopColor="rgba(143, 214, 174, 0)" />
+          </linearGradient>
+        </defs>
+        <path d={area} fill="url(#spark-fill)" className="spark-area" />
+        <polyline points={line} className="spark-line" />
+      </svg>
+    </div>
+  );
+}
+
+const BREAKDOWN_SEGMENTS = [
+  { key: "eagle", label: "Eagles or better", className: "eagle", segClass: "seg-eagle" },
+  { key: "birdie", label: "Birdies", className: "birdie", segClass: "seg-birdie" },
+  { key: "par", label: "Pars", className: "par", segClass: "seg-par" },
+  { key: "bogey", label: "Bogeys", className: "bogey", segClass: "seg-bogey" },
+  { key: "double", label: "Doubles or worse", className: "double", segClass: "seg-double" },
+];
+
+function ScoringBreakdown({ breakdown }) {
+  const { counts, total } = breakdown;
+  return (
+    <div>
+      <div className="breakdown-bar" role="img" aria-label="Share of holes by score vs par">
+        {BREAKDOWN_SEGMENTS.map((segment) =>
+          counts[segment.key] ? (
+            <div key={segment.key} className={segment.segClass} style={{ width: `${(counts[segment.key] / total) * 100}%` }} />
+          ) : null,
+        )}
+      </div>
+      <div className="breakdown-legend">
+        {BREAKDOWN_SEGMENTS.map((segment) => (
+          <div className={`breakdown-legend-row ${segment.className}`} key={segment.key}>
+            <i />
+            <span>{segment.label}</span>
+            <strong>{counts[segment.key]}</strong>
+            <em>{Math.round((counts[segment.key] / total) * 100)}%</em>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function ParTypeList({ rows }) {
+  return (
+    <div className="partype-list">
+      {rows.map((row) => (
+        <div className="partype-row" key={row.par}>
+          <strong>{row.label}</strong>
+          <div className="partype-detail">
+            <span>{row.holes} holes tracked &middot; over par on {row.overParPct}%</span>
+            <div className="partype-track">
+              <div style={{ width: `${Math.min(100, Math.max(4, row.overParPct))}%` }} />
+            </div>
+          </div>
+          <VsParBadge value={row.avgVsPar} perHole />
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function VsParBadge({ value, perHole = false }) {
+  if (!Number.isFinite(value)) return <span className="score-badge">n/a</span>;
+  let tone;
+  if (value < 0) tone = "under";
+  else if (value === 0) tone = "even";
+  else if (perHole ? value < 0.5 : value <= 8) tone = "over";
+  else tone = "blow";
+  const label = perHole ? signedAverage(value) : relativeScoreLabel(value);
+  return <span className={`score-badge ${tone}`}>{label}</span>;
+}
+
+function RecordCard({ label, value, meta }) {
+  return (
+    <div className="record-card">
+      <span>
+        <Trophy size={13} />
+        {label}
+      </span>
+      <strong>{value}</strong>
+      <em>{meta}</em>
+    </div>
+  );
+}
+
 function SummaryChip({ label, value, detail, good }) {
   return (
     <div className={good ? "summary-chip good" : "summary-chip"}>
@@ -1021,19 +1439,31 @@ function Panel({ title, meta, action, children }) {
   );
 }
 
-function TrendChart({ data, label = "Score differential trend" }) {
+function TrendChart({ data, metricKey = "differential", label = "Score differential trend" }) {
   const width = 640;
   const height = 280;
   const pad = { top: 22, right: 18, bottom: 34, left: 42 };
-  const values = data.map((item) => item.differential).filter(Number.isFinite);
-  const minY = Math.floor(Math.min(0, ...values) - 2);
-  const maxY = Math.ceil(Math.max(10, ...values) + 2);
+  const values = data.map((item) => item[metricKey]).filter(Number.isFinite);
+  const metricLabel = metricKey === "score" ? "score" : "differential";
+  if (!values.length) {
+    return <EmptyState title={`No ${metricLabel} data`} text={`This range does not have ${metricLabel} values to chart.`} />;
+  }
+
+  const minValue = metricKey === "differential" ? Math.min(0, ...values) : Math.min(...values);
+  const maxValue = metricKey === "differential" ? Math.max(10, ...values) : Math.max(...values);
+  let minY = Math.floor(minValue - 2);
+  let maxY = Math.ceil(maxValue + 2);
+  if (minY === maxY) {
+    minY -= 1;
+    maxY += 1;
+  }
   const maxIndex = Math.max(...data.map((item) => item.index), 20);
   const plotW = width - pad.left - pad.right;
   const plotH = height - pad.top - pad.bottom;
   const xFor = (index) => pad.left + ((index - 1) / Math.max(1, maxIndex - 1)) * plotW;
   const yFor = (value) => pad.top + ((maxY - value) / Math.max(1, maxY - minY)) * plotH;
-  const points = data.map((item) => `${xFor(item.index)},${yFor(item.differential)}`).join(" ");
+  const pointData = data.filter((item) => Number.isFinite(item[metricKey]));
+  const points = pointData.map((item) => `${xFor(item.index)},${yFor(item[metricKey])}`).join(" ");
   const yTicks = Array.from({ length: 5 }, (_, index) => minY + ((maxY - minY) / 4) * index);
   const xTicks = maxIndex <= 20
     ? [1, 5, 10, 15, 20].filter((tick) => tick <= maxIndex)
@@ -1047,12 +1477,25 @@ function TrendChart({ data, label = "Score differential trend" }) {
   const pointFor = (item) => ({
     item,
     x: xFor(item.index),
-    y: yFor(item.differential),
+    y: yFor(item[metricKey]),
   });
+
+  const baselineY = height - pad.bottom;
+  const areaPath = pointData.length >= 2
+    ? `M${xFor(pointData[0].index)},${baselineY} L${pointData
+        .map((item) => `${xFor(item.index)},${yFor(item[metricKey])}`)
+        .join(" L")} L${xFor(pointData[pointData.length - 1].index)},${baselineY} Z`
+    : null;
 
   return (
     <div className="svg-chart" role="img" aria-label={label}>
       <svg viewBox={`0 0 ${width} ${height}`}>
+        <defs>
+          <linearGradient id="trend-fill" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" className="trend-fill-start" />
+            <stop offset="100%" className="trend-fill-end" />
+          </linearGradient>
+        </defs>
         {yTicks.map((tick) => {
           const y = yFor(tick);
           return (
@@ -1069,22 +1512,23 @@ function TrendChart({ data, label = "Score differential trend" }) {
             {tick}
           </text>
         ))}
+        {areaPath ? <path d={areaPath} className="trend-area" /> : null}
         <polyline points={points} className="trend-line" />
-        {data.map((item) => {
+        {pointData.map((item) => {
           const point = pointFor(item);
           return (
-            <g key={`${item.index}-${item.date}`} className="trend-point">
+            <g key={`${metricKey}-${item.index}-${item.date}`} className="trend-point">
               <circle cx={point.x} cy={point.y} r="3.8" className="trend-dot" />
             </g>
           );
         })}
       </svg>
-      {data.map((item) => {
+      {pointData.map((item) => {
         const point = pointFor(item);
         const alignLeft = point.x > width * 0.62;
         return (
           <span
-            key={`hit-${item.index}-${item.date}`}
+            key={`hit-${metricKey}-${item.index}-${item.date}`}
             className={alignLeft ? "chart-point-button tooltip-left" : "chart-point-button"}
             style={{
               left: `${(point.x / width) * 100}%`,
@@ -1110,8 +1554,14 @@ function RoundTooltip({ item }) {
         {formatDate(item.date)} - {displayValue(item.tee)} tee
       </span>
       <span className="tooltip-grid">
-        <span>Score</span>
+        <span>{item.scoreWasNormalized ? "18H score" : "Score"}</span>
         <strong>{displayValue(item.score)}</strong>
+        {item.scoreWasNormalized ? (
+          <>
+            <span>Posted 9H</span>
+            <strong>{displayValue(item.postedScore)}</strong>
+          </>
+        ) : null}
         <span>Differential</span>
         <strong>{displayValue(item.differential)}</strong>
         <span>Vs par</span>
@@ -1133,14 +1583,18 @@ function RoundTooltip({ item }) {
 }
 
 function DistributionChart({ data }) {
+  const chartColors = CHART_COLORS[useContext(ThemeContext)];
   return (
     <ResponsiveContainer height={280}>
       <BarChart data={data}>
-        <CartesianGrid stroke="#273447" vertical={false} />
-        <XAxis dataKey="label" tickLine={false} axisLine={false} tick={{ fill: "#93a4b8", fontWeight: 700 }} />
-        <YAxis allowDecimals={false} tickLine={false} axisLine={false} tick={{ fill: "#93a4b8", fontWeight: 700 }} />
-        <Tooltip contentStyle={{ borderRadius: 8, borderColor: "#263244", background: "#111a24", color: "#eef5ff" }} />
-        <Bar dataKey="count" fill="#2f7df6" radius={[6, 6, 0, 0]} />
+        <CartesianGrid stroke={chartColors.grid} vertical={false} />
+        <XAxis dataKey="label" tickLine={false} axisLine={false} tick={{ fill: chartColors.tick, fontWeight: 550, fontSize: 12 }} />
+        <YAxis allowDecimals={false} tickLine={false} axisLine={false} tick={{ fill: chartColors.tick, fontWeight: 550, fontSize: 12 }} />
+        <Tooltip
+          cursor={{ fill: chartColors.cursor }}
+          contentStyle={{ borderRadius: 10, borderColor: chartColors.tooltipBorder, background: chartColors.tooltipBg, color: chartColors.tooltipInk }}
+        />
+        <Bar dataKey="count" fill={chartColors.green} radius={[5, 5, 0, 0]} isAnimationActive={false} />
       </BarChart>
     </ResponsiveContainer>
   );
@@ -1206,28 +1660,79 @@ function DrillList({ drills }) {
   );
 }
 
+const ROUND_SORTS = {
+  date: (round) => new Date(round.date).getTime(),
+  course: (round) => courseKey(round.course),
+  score: (round) => round.score,
+  differential: (round) => round.differential,
+  vsPar: (round) => round.vsPar,
+  putts: (round) => round.putts,
+};
+
+function SortHeader({ label, sortKey, sort, onSort }) {
+  const active = sort.key === sortKey;
+  const Icon = !active ? ArrowUpDown : sort.dir === "asc" ? ArrowUp : ArrowDown;
+  return (
+    <button
+      type="button"
+      className={active ? "th-sort sorted" : "th-sort"}
+      onClick={() => onSort(sortKey)}
+      aria-label={`Sort by ${label}${active ? (sort.dir === "asc" ? ", currently ascending" : ", currently descending") : ""}`}
+    >
+      {label}
+      <Icon size={12} />
+    </button>
+  );
+}
+
 function RoundsTable({ rounds, compact = false, onRoundSelect, onCourseSelect }) {
+  const [sort, setSort] = useState({ key: "date", dir: "desc" });
+
+  const sortedRounds = useMemo(() => {
+    const getter = ROUND_SORTS[sort.key] || ROUND_SORTS.date;
+    const factor = sort.dir === "asc" ? 1 : -1;
+    return [...rounds].sort((a, b) => {
+      const aValue = getter(a);
+      const bValue = getter(b);
+      const aMissing = aValue === null || aValue === undefined || (typeof aValue === "number" && !Number.isFinite(aValue));
+      const bMissing = bValue === null || bValue === undefined || (typeof bValue === "number" && !Number.isFinite(bValue));
+      if (aMissing && bMissing) return 0;
+      if (aMissing) return 1;
+      if (bMissing) return -1;
+      if (typeof aValue === "string") return aValue.localeCompare(bValue) * factor;
+      return (aValue - bValue) * factor;
+    });
+  }, [rounds, sort]);
+
+  function toggleSort(key) {
+    setSort((current) =>
+      current.key === key
+        ? { key, dir: current.dir === "asc" ? "desc" : "asc" }
+        : { key, dir: key === "date" ? "desc" : "asc" },
+    );
+  }
+
   if (!rounds.length) return <EmptyState title="No rounds found" text="Connect GHIN or adjust your search filters." />;
   return (
     <div className="table-wrap">
       <table className={compact ? "rounds-table compact" : "rounds-table"}>
         <thead>
           <tr>
-            <th>Date</th>
-            <th>Course</th>
+            <th><SortHeader label="Date" sortKey="date" sort={sort} onSort={toggleSort} /></th>
+            <th><SortHeader label="Course" sortKey="course" sort={sort} onSort={toggleSort} /></th>
             <th>Tee</th>
-            <th>Score</th>
-            <th>Diff</th>
-            <th>Vs Par</th>
+            <th><SortHeader label="Score" sortKey="score" sort={sort} onSort={toggleSort} /></th>
+            <th><SortHeader label="Diff" sortKey="differential" sort={sort} onSort={toggleSort} /></th>
+            <th><SortHeader label="Vs Par" sortKey="vsPar" sort={sort} onSort={toggleSort} /></th>
             <th>Fairways</th>
             <th>GIR</th>
-            <th>Putts</th>
+            <th><SortHeader label="Putts" sortKey="putts" sort={sort} onSort={toggleSort} /></th>
             <th>Pen</th>
             <th>Data</th>
           </tr>
         </thead>
         <tbody>
-          {rounds.map((round) => (
+          {sortedRounds.map((round) => (
             <tr key={round.id}>
               <td>{formatDate(round.date)}</td>
               <td>
@@ -1251,14 +1756,20 @@ function RoundsTable({ rounds, compact = false, onRoundSelect, onCourseSelect })
                     onClick={() => onRoundSelect(round)}
                     aria-label={`View scorecard for ${round.course} on ${formatDate(round.date)}, score ${round.score}`}
                   >
-                    {round.score}
+                    <span className="score-cell-value">
+                      {round.score}
+                      {round.scoreWasNormalized ? <small>{displayValue(round.postedScore)} 9H</small> : null}
+                    </span>
                   </button>
                 ) : (
-                  round.score
+                  <span className="score-cell-value">
+                    {round.score}
+                    {round.scoreWasNormalized ? <small>{displayValue(round.postedScore)} 9H</small> : null}
+                  </span>
                 )}
               </td>
               <td className="num">{round.differential ?? "n/a"}</td>
-              <td className={round.vsPar <= 0 ? "num good-text" : "num"}>{signed(round.vsPar)}</td>
+              <td className="num"><VsParBadge value={round.vsPar} /></td>
               <td>{round.fairwaysHit !== null ? `${round.fairwaysHit} / ${round.fairwaysTotal}` : "-"}</td>
               <td>{round.gir !== null ? `${round.gir} / ${round.holesPlayed}` : "-"}</td>
               <td>{round.putts ?? "-"}</td>
@@ -1277,12 +1788,21 @@ function RoundsTable({ rounds, compact = false, onRoundSelect, onCourseSelect })
 function RoundScorecardModal({ round, onClose }) {
   const holes = Array.isArray(round.holes) ? round.holes : [];
   const summary = (
-    <>
-      <SummaryChip label="Score" value={round.score ?? "n/a"} detail={signed(round.vsPar)} good={Number.isFinite(round.vsPar) && round.vsPar <= 0} />
-      <SummaryChip label="Differential" value={round.differential ?? "n/a"} detail={`${displayValue(round.tee)} tee`} />
-      <SummaryChip label="Rating / Slope" value={`${displayValue(round.rating)} / ${displayValue(round.slope)}`} detail={`${displayValue(round.par)} par`} />
-      <SummaryChip label="Stats" value={round.sourceHasStats ? "Yes" : "No"} detail={round.statsLabel} good={round.sourceHasStats} />
-    </>
+    <div className="round-score-banner">
+      <div className="round-score-meta">
+        <span><strong>{displayValue(round.differential)}</strong> differential</span>
+        <span><strong>{displayValue(round.rating)} / {displayValue(round.slope)}</strong> rating - par {displayValue(round.par)}</span>
+        {round.scoreWasNormalized ? <span>{normalizedScoreDetail(round)}</span> : null}
+        {!round.sourceHasStats ? <span className="data-pill limited">Score only</span> : null}
+      </div>
+      <div className="round-score-main">
+        <span>{round.scoreWasNormalized ? "18H Score" : "Score"}</span>
+        <div>
+          <strong>{round.score ?? "n/a"}</strong>
+          <VsParBadge value={round.vsPar} />
+        </div>
+      </div>
+    </div>
   );
 
   return (
@@ -1405,7 +1925,7 @@ function CourseDetailModal({ course, rounds, onClose, onRoundSelect }) {
                     </button>
                   </td>
                   <td>{round.differential ?? "n/a"}</td>
-                  <td>{signed(round.vsPar)}</td>
+                  <td><VsParBadge value={round.vsPar} /></td>
                   <td>{round.fairwaysHit !== null ? `${round.fairwaysHit} / ${round.fairwaysTotal}` : "-"}</td>
                   <td>{round.gir !== null ? `${round.gir} / ${round.holesPlayed}` : "-"}</td>
                   <td>{round.putts ?? "-"}</td>
@@ -1757,16 +2277,9 @@ function ScorecardGrid({ holes }) {
 
   return (
     <div className="scorecard-layout">
-      <div className="scorecard-total-strip">
-        <SummaryChip label="Total Score" value={totals.score ?? "-"} detail={signed(totals.vsPar)} good={Number.isFinite(totals.vsPar) && totals.vsPar <= 0} />
-        <SummaryChip label="Putts" value={totals.putts ?? "-"} detail="total" />
-        <SummaryChip label="Fairways" value={totals.fairwaysTotal ? `${totals.fairwaysHit}/${totals.fairwaysTotal}` : "-"} detail="hit" />
-        <SummaryChip label="GIR" value={totals.girTotal ? `${totals.gir}/${totals.girTotal}` : "-"} detail="greens" />
-        <SummaryChip label="Penalties" value={totals.penalties ?? "-"} detail="strokes" />
-      </div>
       <div className={back.length ? "scorecard-nines" : "scorecard-nines single"}>
         <NineScorecard title={back.length ? "Front 9" : "Scorecard"} holes={front} />
-        {back.length ? <NineScorecard title="Back 9" holes={back} /> : null}
+        {back.length ? <NineScorecard title="Back 9" holes={back} roundTotals={totals} /> : null}
       </div>
     </div>
   );
@@ -1778,6 +2291,7 @@ function scorecardTotals(holes) {
     return values.length ? values.reduce((sum, value) => sum + value, 0) : null;
   };
   const par = sumFinite("par");
+  const yards = sumFinite("yards");
   const score = sumFinite("score");
   const putts = sumFinite("putts");
   const penalties = sumFinite("penaltyStrokes");
@@ -1786,6 +2300,7 @@ function scorecardTotals(holes) {
 
   return {
     par,
+    yards,
     score,
     putts,
     penalties,
@@ -1797,12 +2312,19 @@ function scorecardTotals(holes) {
   };
 }
 
-function NineScorecard({ title, holes }) {
+function NineScorecard({ title, holes, roundTotals = null }) {
   const totals = scorecardTotals(holes);
   const cell = (value) => (value === null || value === undefined ? "-" : value);
-  const totalCell = (value) => (value === null || value === undefined ? "-" : value);
-  const booleanCell = (value) => (value === null || value === undefined ? "-" : value ? "Y" : "N");
   const vsParFor = (hole) => (Number.isFinite(hole.score) && Number.isFinite(hole.par) ? hole.score - hole.par : null);
+  const hasYards = holes.some((hole) => Number.isFinite(hole.yards));
+  const statDot = (value, key) =>
+    value === null || value === undefined ? (
+      <td key={key} className="stat-na">-</td>
+    ) : (
+      <td key={key}>
+        <span className={value ? "stat-dot hit" : "stat-dot miss"} role="img" aria-label={value ? "yes" : "no"} />
+      </td>
+    );
 
   return (
     <section className="scorecard-nine">
@@ -1813,46 +2335,71 @@ function NineScorecard({ title, holes }) {
       <div className="scorecard-wrap">
         <table className="scorecard-grid">
           <thead>
-            <tr>
+            <tr className="hole-row">
               <th>Hole</th>
               {holes.map((hole) => <th key={`h-${hole.hole}`}>{hole.hole}</th>)}
               <th>Total</th>
+              {roundTotals ? <th className="round-col">Round</th> : null}
             </tr>
+            <tr className="par-row">
+              <th>Par</th>
+              {holes.map((hole) => <th key={`p-${hole.hole}`}>{cell(hole.par)}</th>)}
+              <th>{cell(totals.par)}</th>
+              {roundTotals ? <th className="round-col">{cell(roundTotals.par)}</th> : null}
+            </tr>
+            {hasYards ? (
+              <tr className="yds-row">
+                <th>Yds</th>
+                {holes.map((hole) => <th key={`y-${hole.hole}`}>{cell(hole.yards)}</th>)}
+                <th>{cell(totals.yards)}</th>
+                {roundTotals ? <th className="round-col">{cell(roundTotals.yards)}</th> : null}
+              </tr>
+            ) : null}
           </thead>
           <tbody>
-            <tr>
-              <th>Par</th>
-              {holes.map((hole) => <td key={`p-${hole.hole}`}>{cell(hole.par)}</td>)}
-              <td>{totalCell(totals.par)}</td>
-            </tr>
-            <tr>
+            <tr className="score-row">
               <th>Score</th>
               {holes.map((hole) => (
-                <td key={`s-${hole.hole}`} className={vsParFor(hole) >= 2 ? "bad-cell" : vsParFor(hole) <= -1 ? "good-cell" : ""}>
+                <td key={`s-${hole.hole}`} className={scoreMarkClass(vsParFor(hole))}>
                   {cell(hole.score)}
                 </td>
               ))}
-              <td>{totalCell(totals.score)}</td>
+              <td className="score-total">
+                <span>{cell(totals.score)}</span>
+                {Number.isFinite(totals.vsPar) ? <small>{signed(totals.vsPar)}</small> : null}
+              </td>
+              {roundTotals ? (
+                <td className="score-total round-col">
+                  <span>{cell(roundTotals.score)}</span>
+                  {Number.isFinite(roundTotals.vsPar) ? <small>{signed(roundTotals.vsPar)}</small> : null}
+                </td>
+              ) : null}
             </tr>
-            <tr>
-              <th>+/-</th>
-              {holes.map((hole) => <td key={`v-${hole.hole}`}>{signed(vsParFor(hole))}</td>)}
-              <td>{signed(totals.vsPar)}</td>
-            </tr>
-            <tr>
+            <tr className="stat-row">
               <th>Putts</th>
-              {holes.map((hole) => <td key={`pt-${hole.hole}`}>{cell(hole.putts)}</td>)}
-              <td>{totalCell(totals.putts)}</td>
+              {holes.map((hole) => (
+                <td key={`pt-${hole.hole}`} className={Number.isFinite(hole.putts) && hole.putts >= 3 ? "stat-warn" : ""}>
+                  {cell(hole.putts)}
+                </td>
+              ))}
+              <td>{cell(totals.putts)}</td>
+              {roundTotals ? <td className="round-col">{cell(roundTotals.putts)}</td> : null}
             </tr>
-            <tr>
-              <th>FWY</th>
-              {holes.map((hole) => <td key={`f-${hole.hole}`}>{booleanCell(hole.fairwayHit)}</td>)}
+            <tr className="stat-row">
+              <th>Fwy</th>
+              {holes.map((hole) => statDot(hole.fairwayHit, `f-${hole.hole}`))}
               <td>{totals.fairwaysTotal ? `${totals.fairwaysHit}/${totals.fairwaysTotal}` : "-"}</td>
+              {roundTotals ? (
+                <td className="round-col">{roundTotals.fairwaysTotal ? `${roundTotals.fairwaysHit}/${roundTotals.fairwaysTotal}` : "-"}</td>
+              ) : null}
             </tr>
-            <tr>
+            <tr className="stat-row">
               <th>GIR</th>
-              {holes.map((hole) => <td key={`g-${hole.hole}`}>{booleanCell(hole.gir)}</td>)}
+              {holes.map((hole) => statDot(hole.gir, `g-${hole.hole}`))}
               <td>{totals.girTotal ? `${totals.gir}/${totals.girTotal}` : "-"}</td>
+              {roundTotals ? (
+                <td className="round-col">{roundTotals.girTotal ? `${roundTotals.gir}/${roundTotals.girTotal}` : "-"}</td>
+              ) : null}
             </tr>
           </tbody>
         </table>

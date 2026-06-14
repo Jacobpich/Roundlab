@@ -3,6 +3,7 @@ import cors from "cors";
 import crypto from "node:crypto";
 import express from "express";
 import {
+  fetchCourseDetails,
   fetchGolferScores,
   fetchGolferScoresWithStats,
   fetchGolferStatistics,
@@ -11,7 +12,7 @@ import {
   loginToGhin,
 } from "./ghinClient.js";
 import { analyzeRecent20 } from "../src/lib/analysis.js";
-import { countScoreRows, mergeScorePayloads, normalizeRounds } from "../src/lib/rounds.js";
+import { applyCourseDetails, countScoreRows, mergeScorePayloads, normalizeRounds } from "../src/lib/rounds.js";
 
 const sessions = new Map();
 
@@ -31,6 +32,29 @@ export function createApp({ store = sessions, ghin = {} } = {}) {
   const getScoresWithStats = ghin.fetchGolferScoresWithStats || fetchGolferScoresWithStats;
   const getHistory = ghin.fetchHandicapHistory || fetchHandicapHistory;
   const getStats = ghin.fetchGolferStatistics || fetchGolferStatistics;
+  const getCourseDetails = ghin.fetchCourseDetails || fetchCourseDetails;
+  const courseDetailsCache = new Map();
+
+  // GHIN scorecard rows omit hole lengths and 9-hole postings need the tee's
+  // full-18 rating to project an 18-hole score, so pull course/tee-set details
+  // for any round that needs either.
+  async function attachCourseDetails(rounds, token) {
+    const needsDetails = (round) => {
+      if (round.courseId === null || round.courseId === undefined) return false;
+      if (round.holesPlayed === 9 && Number.isFinite(round.differential)) return true;
+      return Array.isArray(round.holes) && round.holes.length && round.holes.some((hole) => !Number.isFinite(hole.yards));
+    };
+    const courseIds = [...new Set(rounds.filter(needsDetails).map((round) => String(round.courseId)))];
+    if (!courseIds.length) return rounds;
+    await Promise.all(
+      courseIds.map(async (courseId) => {
+        if (!courseDetailsCache.has(courseId)) {
+          courseDetailsCache.set(courseId, await getCourseDetails({ token, courseId }).catch(() => null));
+        }
+      }),
+    );
+    return applyCourseDetails(rounds, courseDetailsCache);
+  }
 
   function setSessionCookie(res, id) {
     res.cookie("roundlab_sid", id, {
@@ -71,7 +95,10 @@ export function createApp({ store = sessions, ghin = {} } = {}) {
     ]);
 
     const scoresWithStats = statsResult.data;
-    const rounds = normalizeRounds(mergeScorePayloads(scores, scoresWithStats));
+    const rounds = await attachCourseDetails(
+      normalizeRounds(mergeScorePayloads(scores, scoresWithStats)),
+      session.token,
+    );
     const summaryScoreRows = countScoreRows(scores);
     const statsScoreRows = countScoreRows(scoresWithStats);
     const statsRoundsImported = rounds.filter((round) => round.sourceHasStats).length;

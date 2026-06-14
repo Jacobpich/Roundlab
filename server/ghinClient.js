@@ -242,6 +242,14 @@ export async function fetchGolferScoresWithStats({ token, ghinNumber, extraParam
   throw lastError || new Error("GHIN stats score request failed.");
 }
 
+export async function fetchCourseDetails({ token, courseId }) {
+  const params = queryString({ source: DEFAULT_SOURCE });
+  return requestJson(`/api/v1/courses/${encodeURIComponent(courseId)}.json?${params}`, {
+    method: "GET",
+    headers: authHeaders(token),
+  });
+}
+
 export async function fetchHandicapHistory({ token, ghinNumber }) {
   const now = new Date();
   const begin = new Date(now);

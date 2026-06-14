@@ -156,6 +156,7 @@ function normalizeHole(hole, index) {
   return {
     hole: toNumber(firstDefined(hole.hole, hole.hole_number, hole.number), index + 1),
     par,
+    yards: toNumber(firstDefined(hole.yardage, hole.yards, hole.length, hole.Length), null),
     score,
     putts: unplayed ? null : toNumber(firstDefined(hole.putts, hole.number_of_putts), null),
     fairwayHit: unplayed ? null : fairwayHit,
@@ -194,6 +195,26 @@ function deriveStatsFromHoles(holes) {
   };
 }
 
+function round1(value) {
+  return Number.isFinite(value) ? Math.round(value * 10) / 10 : null;
+}
+
+function inferHolesPlayed(scoreValue, explicitHolesPlayed, holes) {
+  if (Number.isFinite(scoreValue) && scoreValue < 55) return 9;
+  if (explicitHolesPlayed === 9 || explicitHolesPlayed === 18) return explicitHolesPlayed;
+  if (holes.length === 9 || holes.length === 18) return holes.length;
+  return 18;
+}
+
+function normalizeNineHoleScore(scoreValue, holesPlayed) {
+  return holesPlayed === 9 && Number.isFinite(scoreValue) ? round1(scoreValue * 2) : scoreValue;
+}
+
+function normalizeNineHolePar(par, holesPlayed) {
+  if (holesPlayed !== 9 || !Number.isFinite(par)) return par;
+  return par <= 45 ? round1(par * 2) : par;
+}
+
 function normalizeRound(score, index = 0) {
   const holes = normalizeHoles(score);
   const derived = deriveStatsFromHoles(holes);
@@ -201,8 +222,12 @@ function normalizeRound(score, index = 0) {
     firstDefined(score.adjusted_gross_score, score.score, score.gross_score, score.total_score, score.Score),
     null,
   );
-  const holeCountFallback = holes.length === 9 || holes.length === 18 ? holes.length : 18;
-  const par = toNumber(firstDefined(score.course_par, score.par, score.tee_set?.par, score.tee?.par), holes.reduce((sum, h) => sum + (h.par || 0), 0) || null);
+  const explicitHolesPlayed = toNumber(firstDefined(score.number_of_holes, score.holes_played), null);
+  const holesPlayed = inferHolesPlayed(scoreValue, explicitHolesPlayed, holes);
+  const sourcePar = toNumber(firstDefined(score.course_par, score.par, score.tee_set?.par, score.tee?.par), holes.reduce((sum, h) => sum + (h.par || 0), 0) || null);
+  const normalizedScore = normalizeNineHoleScore(scoreValue, holesPlayed);
+  const par = normalizeNineHolePar(sourcePar, holesPlayed);
+  const scoreWasNormalized = holesPlayed === 9 && Number.isFinite(scoreValue) && normalizedScore !== scoreValue;
   const fairwaysHit = toNumber(
     firstDefined(
       score.fairways_hit,
@@ -282,13 +307,19 @@ function normalizeRound(score, index = 0) {
     id: String(firstDefined(score.id, score.score_id, score.ScoreID, `round-${index}`)),
     date: toDateString(firstDefined(score.played_at, score.date_played, score.playedAt, score.date, score.DatePlayed)),
     course: firstDefined(score.course_name, score.facility_name, score.course?.name, score.CourseName, "Unknown Course"),
+    courseId: firstDefined(score.course_id, score.courseId, score.CourseId, score.course?.id) ?? null,
     tee: firstDefined(score.tee_name, score.tee_set_name, score.tee?.name, score.tee_set?.name, "Unknown tee"),
-    score: scoreValue,
+    teeSetId: firstDefined(score.tee_set_id, score.teeSetId, score.tee_set?.id, score.tee_set_rating_id, score.TeeSetRatingId) ?? null,
+    score: normalizedScore,
+    postedScore: scoreValue,
+    scoreWasNormalized,
+    scoreNormalization: scoreWasNormalized ? "doubled" : null,
     differential: toNumber(firstDefined(score.differential, score.score_differential, score.hcp_differential), null),
     rating: toNumber(firstDefined(score.course_rating, score.rating, score.tee_set?.rating), null),
     slope: toNumber(firstDefined(score.slope_rating, score.slope, score.tee_set?.slope), null),
     par,
-    holesPlayed: toNumber(firstDefined(score.number_of_holes, score.holes_played), holeCountFallback),
+    postedPar: sourcePar,
+    holesPlayed,
     fairwaysHit,
     fairwaysTotal,
     gir,
@@ -313,6 +344,124 @@ export function normalizeRounds(payload) {
     .map(normalizeRound)
     .filter((round) => round.date && round.score !== null)
     .sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
+}
+
+function courseTeeSets(details) {
+  const sets = firstDefined(details?.TeeSets, details?.tee_sets, details?.teeSets, details?.Facility?.TeeSets);
+  return Array.isArray(sets) ? sets : [];
+}
+
+function teeSetIdOf(teeSet) {
+  return firstDefined(teeSet?.TeeSetRatingId, teeSet?.tee_set_rating_id, teeSet?.Id, teeSet?.id) ?? null;
+}
+
+function teeSetNameOf(teeSet) {
+  const name = firstDefined(teeSet?.TeeSetRatingName, teeSet?.Name, teeSet?.name, "");
+  return typeof name === "string" ? name : "";
+}
+
+function teeSetYardsByHole(teeSet) {
+  const holes = firstDefined(teeSet?.Holes, teeSet?.holes);
+  const yardsByHole = new Map();
+  if (!Array.isArray(holes)) return yardsByHole;
+  for (const hole of holes) {
+    const number = toNumber(firstDefined(hole?.Number, hole?.HoleNumber, hole?.number, hole?.hole_number), null);
+    const yards = toNumber(firstDefined(hole?.Length, hole?.length, hole?.Yardage, hole?.yardage, hole?.yards), null);
+    if (Number.isFinite(number) && Number.isFinite(yards) && yards > 0) yardsByHole.set(number, yards);
+  }
+  return yardsByHole;
+}
+
+function teeSetHolesCount(teeSet) {
+  const holes = firstDefined(teeSet?.Holes, teeSet?.holes);
+  return Array.isArray(holes) ? holes.length : null;
+}
+
+function teeSetTotalRating(teeSet) {
+  const ratings = firstDefined(teeSet?.Ratings, teeSet?.ratings);
+  if (!Array.isArray(ratings)) return null;
+  const total = ratings.find(
+    (rating) => String(firstDefined(rating?.RatingType, rating?.rating_type, "")).toLowerCase() === "total",
+  );
+  if (!total) return null;
+  return {
+    rating: toNumber(firstDefined(total.CourseRating, total.course_rating), null),
+    slope: toNumber(firstDefined(total.SlopeRating, total.slope_rating), null),
+  };
+}
+
+function matchTeeSet(teeSets, round) {
+  const targetId = round.teeSetId !== null && round.teeSetId !== undefined ? String(round.teeSetId) : null;
+  if (targetId) {
+    const byId = teeSets.find((teeSet) => {
+      const id = teeSetIdOf(teeSet);
+      return id !== null && String(id) === targetId;
+    });
+    if (byId) return byId;
+  }
+  const teeName = typeof round.tee === "string" ? round.tee.trim().toLowerCase() : "";
+  if (teeName) {
+    const byName = teeSets.find((teeSet) => {
+      const name = teeSetNameOf(teeSet).trim().toLowerCase();
+      return name && (name === teeName || name.startsWith(teeName) || teeName.startsWith(name));
+    });
+    if (byName) return byName;
+  }
+  return null;
+}
+
+// Enriches normalized rounds with GHIN course/tee-set details. Fills
+// hole.yards for scorecard rows that came back without lengths, and replaces
+// the doubled 9-hole score with a differential-based 18-hole projection when
+// the nine was played on an 18-hole course (a true 9-hole course keeps the
+// played-twice doubling). courseDetailsById maps String(courseId) to the
+// /courses/{id}.json payload; rounds without a confident tee match are left
+// untouched rather than guessing the wrong tee box.
+export function applyCourseDetails(rounds, courseDetailsById) {
+  const detailsFor = (courseId) =>
+    courseDetailsById instanceof Map ? courseDetailsById.get(String(courseId)) : courseDetailsById?.[String(courseId)];
+  return rounds.map((round) => {
+    if (round.courseId === null || round.courseId === undefined) return round;
+    const details = detailsFor(round.courseId);
+    if (!details) return round;
+    const teeSet = matchTeeSet(courseTeeSets(details), round);
+    if (!teeSet) return round;
+
+    let updated = round;
+
+    if (Array.isArray(round.holes) && round.holes.length && !round.holes.every((hole) => Number.isFinite(hole.yards))) {
+      const yardsByHole = teeSetYardsByHole(teeSet);
+      if (yardsByHole.size) {
+        updated = {
+          ...updated,
+          holes: updated.holes.map((hole) =>
+            Number.isFinite(hole.yards) ? hole : { ...hole, yards: yardsByHole.get(hole.hole) ?? null },
+          ),
+        };
+      }
+    }
+
+    // 18-hole equivalent: rating + (slope / 113) * differential, using the
+    // tee's full-18 rating. GHIN's posted differential for a 9-hole round is
+    // already on the 18-hole scale.
+    if (round.holesPlayed === 9 && Number.isFinite(round.differential) && (teeSetHolesCount(teeSet) ?? 0) >= 18) {
+      const total = teeSetTotalRating(teeSet);
+      if (total && Number.isFinite(total.rating) && Number.isFinite(total.slope)) {
+        updated = {
+          ...updated,
+          score: Math.round(total.rating + (total.slope / 113) * round.differential),
+          scoreWasNormalized: true,
+          scoreNormalization: "projected",
+          rating: total.rating,
+          slope: total.slope,
+        };
+        const teePar = toNumber(firstDefined(teeSet.TotalPar, teeSet.total_par), null);
+        if (Number.isFinite(teePar)) updated.par = teePar;
+      }
+    }
+
+    return updated;
+  });
 }
 
 export function summarizeRound(round) {

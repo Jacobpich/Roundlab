@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { mergeScorePayloads, normalizeRounds, summarizeRound } from "./rounds.js";
+import { applyCourseDetails, mergeScorePayloads, normalizeRounds, summarizeRound } from "./rounds.js";
 
 describe("normalizeRounds", () => {
   it("normalizes score-only GHIN rounds", () => {
@@ -84,6 +84,36 @@ describe("normalizeRounds", () => {
 
     expect(rounds.map((round) => round.id)).toEqual(["4", "5", "6"]);
     expect(rounds[2].holesPlayed).toBe(9);
+    expect(rounds[2]).toMatchObject({
+      score: 82,
+      postedScore: 41,
+      scoreWasNormalized: true,
+    });
+  });
+
+  it("infers sub-55 scores as 9-hole rounds and normalizes them to 18-hole equivalents", () => {
+    const rounds = normalizeRounds({
+      scores: [
+        {
+          id: 7,
+          played_at: "2026-04-15",
+          adjusted_gross_score: 41,
+          course_name: "Nine Hole Club",
+          par: 36,
+        },
+      ],
+    });
+    const summary = summarizeRound(rounds[0]);
+
+    expect(summary).toMatchObject({
+      score: 82,
+      postedScore: 41,
+      scoreWasNormalized: true,
+      holesPlayed: 9,
+      par: 72,
+      postedPar: 36,
+      vsPar: 10,
+    });
   });
 
   it("normalizes GHIN hole_details and derives round stats", () => {
@@ -187,5 +217,134 @@ describe("normalizeRounds", () => {
       gir: 1,
       putts: 31,
     });
+  });
+});
+
+describe("applyCourseDetails", () => {
+  const baseScore = {
+    id: 200,
+    played_at: "2026-06-05",
+    course_name: "Avery Ranch Golf Club",
+    course_id: 123,
+    tee_set_id: 456,
+    tee_name: "Gold",
+    adjusted_gross_score: 85,
+    par: 72,
+    hole_details: [
+      { hole_number: 1, par: 4, score: 5, putts: 2 },
+      { hole_number: 2, par: 3, score: 3, putts: 1 },
+    ],
+  };
+
+  it("fills hole yardages from the matching tee set by id", () => {
+    const rounds = normalizeRounds({ scores: [baseScore] });
+    const details = new Map([
+      [
+        "123",
+        {
+          TeeSets: [
+            { TeeSetRatingId: 999, Name: "Blue", Holes: [{ Number: 1, Length: 380 }, { Number: 2, Length: 150 }] },
+            { TeeSetRatingId: 456, Name: "Gold", Holes: [{ Number: 1, Length: 412 }, { Number: 2, Length: 178 }] },
+          ],
+        },
+      ],
+    ]);
+
+    const [round] = applyCourseDetails(rounds, details);
+    expect(round.holes.map((hole) => hole.yards)).toEqual([412, 178]);
+  });
+
+  it("falls back to matching the tee set by name when ids are missing", () => {
+    const rounds = normalizeRounds({ scores: [{ ...baseScore, tee_set_id: undefined }] });
+    const details = new Map([
+      ["123", { tee_sets: [{ name: "Gold M", holes: [{ hole_number: 1, length: 405 }, { hole_number: 2, length: 170 }] }] }],
+    ]);
+
+    const [round] = applyCourseDetails(rounds, details);
+    expect(round.holes.map((hole) => hole.yards)).toEqual([405, 170]);
+  });
+
+  it("leaves yardage untouched when no tee set matches", () => {
+    const rounds = normalizeRounds({ scores: [baseScore] });
+    const details = new Map([
+      ["123", { TeeSets: [{ TeeSetRatingId: 999, Name: "Blue", Holes: [{ Number: 1, Length: 380 }] }] }],
+    ]);
+
+    const [round] = applyCourseDetails(rounds, details);
+    expect(round.holes.every((hole) => hole.yards === null)).toBe(true);
+  });
+
+  const nineHoleScore = {
+    id: 300,
+    played_at: "2026-06-07",
+    course_name: "Evening Nine Club",
+    course_id: 321,
+    tee_set_id: 777,
+    tee_name: "Gold",
+    adjusted_gross_score: 41,
+    number_of_holes: 9,
+    score_differential: 5.1,
+    course_rating: 35.2,
+    slope_rating: 128,
+    par: 36,
+  };
+
+  it("projects a 9-hole round on an 18-hole course from its differential", () => {
+    const rounds = normalizeRounds({ scores: [nineHoleScore] });
+    expect(rounds[0]).toMatchObject({ score: 82, scoreNormalization: "doubled" });
+
+    const details = new Map([
+      [
+        "321",
+        {
+          TeeSets: [
+            {
+              TeeSetRatingId: 777,
+              Name: "Gold",
+              TotalPar: 72,
+              Holes: Array.from({ length: 18 }, (_, i) => ({ Number: i + 1, Length: 380 })),
+              Ratings: [
+                { RatingType: "Front", CourseRating: 35.2, SlopeRating: 128 },
+                { RatingType: "Total", CourseRating: 71.3, SlopeRating: 124 },
+              ],
+            },
+          ],
+        },
+      ],
+    ]);
+
+    const [round] = applyCourseDetails(rounds, details);
+    // 71.3 + (124 / 113) * 5.1 = 76.9 -> 77
+    expect(round).toMatchObject({
+      score: 77,
+      postedScore: 41,
+      scoreWasNormalized: true,
+      scoreNormalization: "projected",
+      rating: 71.3,
+      slope: 124,
+      par: 72,
+    });
+  });
+
+  it("keeps the doubled score for a 9-hole round on a true 9-hole course", () => {
+    const rounds = normalizeRounds({ scores: [nineHoleScore] });
+    const details = new Map([
+      [
+        "321",
+        {
+          TeeSets: [
+            {
+              TeeSetRatingId: 777,
+              Name: "Gold",
+              Holes: Array.from({ length: 9 }, (_, i) => ({ Number: i + 1, Length: 320 })),
+              Ratings: [{ RatingType: "Total", CourseRating: 35.2, SlopeRating: 128 }],
+            },
+          ],
+        },
+      ],
+    ]);
+
+    const [round] = applyCourseDetails(rounds, details);
+    expect(round).toMatchObject({ score: 82, scoreNormalization: "doubled" });
   });
 });

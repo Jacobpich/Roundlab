@@ -8,27 +8,101 @@ const courses = [
   ["Birdsfoot Golf Club", "White 68.4/126"],
 ];
 
-function holesFor(score, par = 72, seed = 0) {
-  const holes = [];
-  let remaining = score - par;
-  for (let i = 0; i < 18; i += 1) {
-    const holePar = [4, 4, 3, 5, 4, 4, 3, 5, 4, 4, 5, 3, 4, 4, 4, 5, 3, 4][i];
-    let over = 0;
-    if (remaining > 0 && (i + seed) % 5 === 0) over = 2;
-    else if (remaining > 0 && (i + seed) % 2 === 0) over = 1;
-    else if (remaining < 0 && (i + seed) % 7 === 0) over = -1;
-    remaining -= over;
-    holes.push({
-      hole: i + 1,
-      par: holePar,
-      score: Math.max(1, holePar + over),
-      putts: 1 + ((i + seed) % 4 === 0 ? 2 : 1),
-      fairwayHit: holePar === 3 ? null : (i + seed) % 3 !== 0,
-      gir: over <= 0 || (i + seed) % 4 === 0,
-      penaltyStrokes: (i + seed) % 11 === 0 ? 1 : 0,
-    });
+const HOLE_PARS = [4, 4, 3, 5, 4, 4, 3, 5, 4, 4, 5, 3, 4, 4, 4, 5, 3, 4];
+const HOLE_INDEXES = HOLE_PARS.map((_, index) => index);
+
+function createRng(seed) {
+  let state = (seed * 2654435761 + 1013904223) >>> 0;
+  return () => {
+    state = (state * 1664525 + 1013904223) >>> 0;
+    return state / 4294967296;
+  };
+}
+
+function shuffled(items, rand) {
+  const list = [...items];
+  for (let i = list.length - 1; i > 0; i -= 1) {
+    const j = Math.floor(rand() * (i + 1));
+    [list[i], list[j]] = [list[j], list[i]];
   }
-  return holes;
+  return list;
+}
+
+// Yardages are seeded by course, not round, so repeat visits to the same
+// course show the same scorecard lengths.
+function yardsForCourse(courseSeed) {
+  const rand = createRng(courseSeed * 7 + 101);
+  return HOLE_PARS.map((par) => {
+    if (par === 3) return 140 + Math.floor(rand() * 75);
+    if (par === 4) return 320 + Math.floor(rand() * 115);
+    return 470 + Math.floor(rand() * 85);
+  });
+}
+
+// Spreads a round's summary stats across 18 holes so the generated rows sum
+// back to the round-level fairwaysHit, gir, putts, penalties, and score.
+function holesFor({ score, par = 72, fairwaysHit, gir, putts, penalties }, seed = 0, courseSeed = seed) {
+  const rand = createRng(seed + 1);
+  const yards = yardsForCourse(courseSeed);
+
+  const fairwayIndexes = HOLE_INDEXES.filter((i) => HOLE_PARS[i] !== 3);
+  const fairwayHitSet = new Set(shuffled(fairwayIndexes, rand).slice(0, fairwaysHit));
+  const girSet = new Set(shuffled(HOLE_INDEXES, rand).slice(0, gir));
+  const missedGreens = HOLE_INDEXES.filter((i) => !girSet.has(i));
+
+  const penaltyByHole = HOLE_PARS.map(() => 0);
+  for (const i of shuffled(missedGreens, rand).slice(0, penalties)) penaltyByHole[i] = 1;
+
+  // Start every hole at two putts, then convert holes to one-putts (scrambles
+  // on missed greens first) or three-putts until the round total matches.
+  const puttsByHole = HOLE_PARS.map(() => 2);
+  let puttsDiff = putts - 36;
+  const onePuttOrder = [...shuffled(missedGreens, rand), ...shuffled([...girSet], rand)];
+  const threePuttOrder = [...shuffled([...girSet], rand), ...shuffled(missedGreens, rand)];
+  for (const i of onePuttOrder) {
+    if (puttsDiff >= 0) break;
+    puttsByHole[i] = 1;
+    puttsDiff += 1;
+  }
+  for (const i of threePuttOrder) {
+    if (puttsDiff <= 0) break;
+    puttsByHole[i] = 3;
+    puttsDiff -= 1;
+  }
+
+  // Per-hole score: missed greens and penalties cost a stroke, putts above or
+  // below two move it the rest of the way, then nudge holes by one until the
+  // deltas sum exactly to score - par.
+  const deltas = HOLE_INDEXES.map((i) => (puttsByHole[i] - 2) + (girSet.has(i) ? 0 : 1) + penaltyByHole[i]);
+  let residual = (score - par) - deltas.reduce((sum, delta) => sum + delta, 0);
+  const adjustOrder = [...shuffled(missedGreens, rand), ...shuffled([...girSet], rand)];
+  while (residual !== 0) {
+    let moved = false;
+    for (const i of adjustOrder) {
+      if (residual === 0) break;
+      if (residual > 0 && deltas[i] < 3) {
+        deltas[i] += 1;
+        residual -= 1;
+        moved = true;
+      } else if (residual < 0 && deltas[i] > -1) {
+        deltas[i] -= 1;
+        residual += 1;
+        moved = true;
+      }
+    }
+    if (!moved) break;
+  }
+
+  return HOLE_INDEXES.map((i) => ({
+    hole: i + 1,
+    par: HOLE_PARS[i],
+    yards: yards[i],
+    score: HOLE_PARS[i] + deltas[i],
+    putts: puttsByHole[i],
+    fairwayHit: HOLE_PARS[i] === 3 ? null : fairwayHitSet.has(i),
+    gir: girSet.has(i),
+    penaltyStrokes: penaltyByHole[i],
+  }));
 }
 
 export const sampleRounds = [
@@ -75,6 +149,6 @@ export const sampleRounds = [
     putts,
     penalties,
     sourceHasStats: fairwaysHit !== null,
-    holes: fairwaysHit !== null ? holesFor(score, 72, index) : [],
+    holes: fairwaysHit !== null ? holesFor({ score, par: 72, fairwaysHit, gir, putts, penalties }, index, index % courses.length) : [],
   };
 });
